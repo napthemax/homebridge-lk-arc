@@ -32,7 +32,7 @@ If you already paired the rooms with 0.1.0, the names are filled in automaticall
 
 ## Install
 
-You need Node.js 18.20, 20, or 22, and Homebridge 1.8 (2.0 beta should work).
+You need Node.js 22 (22.12 or later) or 24, and Homebridge 1.8 (2.0 beta should work).
 
 In the Homebridge UI, open Plugins and search for **LK Arc** or `homebridge-lk-arc`. From a shell:
 
@@ -184,7 +184,7 @@ npm run build
 npm test
 ```
 
-Tests use the synthetic fixtures and never call LK. CI runs lint, `tsc`, and the tests on Node 20 and 22. Publishing is a separate workflow that runs only when a `vX.Y.Z` tag is pushed.
+Tests use the synthetic fixtures and never call LK. CI runs lint, `tsc`, and the tests on Node 22 and 24. Publishing is a separate workflow that runs only when a `vX.Y.Z` tag is pushed.
 
 ## License
 
