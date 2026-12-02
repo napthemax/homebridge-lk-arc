@@ -4,6 +4,14 @@
 
 - Note the 2026-11-01 live check (one account, four rooms) in the README and in the Sunday test notes.
 - Run GitHub Actions checkout and setup-node on their current major versions, which use Node 24.
+- Never log response bodies from `auth/auth/login`, `auth/auth/refresh` or `auth/auth/user`; log the status and a short fixed reason instead. Other error snippets are masked before they are shortened, and JSON-escaped copies of the password and tokens are masked too.
+- Validate the user id, hub identity and sensor MAC before they go into an LK URL path. The user id and hub identity are URL-encoded; the MAC keeps its colons unless `encodeMac` is on.
+- Show a room as faulted in HomeKit (Status Fault, Status Active off) after three poll intervals, and at least 15 minutes, without a fresh reading. It clears on the next good reading.
+- When a setpoint write fails, put the Home app target back to the last setpoint LK confirmed and read the room again.
+- Require Node.js 22.12 or later, or 24. Node 18 and 20 are end-of-life. CI tests on Node 22 and 24.
+- Upgrade Vitest to 5.1.2 (fixes GHSA-5xrq-8626-4rwp and other dev-only advisories) and typescript-eslint to 8.74.
+- Pin GitHub Actions to commit SHAs, pin npm 11.21.3 in the release workflow, and give CI read-only repository access.
+- Ignore `.env` files, local Homebridge config and OS/editor files in git.
 
 ## 0.1.2
 

@@ -1,3 +1,26 @@
 node_modules/
 dist/
 coverage/
+
+# Credentials and local Homebridge config
+.env
+.env.*
+config.json
+*.local.json
+.homebridge/
+persist/
+accessories/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

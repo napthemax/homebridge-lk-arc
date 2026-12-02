@@ -22,9 +22,11 @@ On each poll the plugin:
 5. Skips a sensor whose `desiredTemperature` is null, and removes a HomeKit accessory when its room disappears.
 6. Maps each room to a Thermostat: temperatures and humidity are the cloud values divided by 10. Heating is inferred (current below target means heating). The target mode is heat only, in Celsius.
 
-Setting the temperature in Home sends `POST control/arc/sense/{mac}/temperature` with `{"temperature": <tenths>}` after a short debounce. The value is clamped to 5–30 °C and rounded to the nearest 0.5 °C. If it matches the last known setpoint, nothing is sent. Hub structure is read from LK's cache, so for 20 seconds after a successful write the plugin keeps the temperature it just sent if that cache still shows the previous one.
+Setting the temperature in Home sends `POST control/arc/sense/{mac}/temperature` with `{"temperature": <tenths>}` after a short debounce. The value is clamped to 5–30 °C and rounded to the nearest 0.5 °C. If it matches the last known setpoint, nothing is sent. Hub structure is read from LK's cache, so for 20 seconds after a successful write the plugin keeps the temperature it just sent if that cache still shows the previous one. If the write fails, the Home app target goes back to the last setpoint LK confirmed and the room is read again.
 
-Passwords and tokens are masked in the log.
+A room that gets no fresh reading for three poll intervals (at least 15 minutes) shows Status Fault and Status Active off in HomeKit, and keeps its last values. Both clear on the next good reading.
+
+Passwords and tokens are masked in the log, including JSON-escaped copies. Error bodies from the login and token refresh calls are never logged; only the status and a short reason are.
 
 The Home app shows the LK zone name (`zone.zoneName`). It is written to the accessory, Accessory Information, and the thermostat's Name and ConfiguredName. When a battery or humidity reading is present, those services are named `<room> Battery` and `<room> Humidity`. A name you set in the Home app is kept until that zone name changes in LK, and it is never written back to LK.
 
@@ -32,7 +34,7 @@ If you already paired the rooms with 0.1.0, the names are filled in automaticall
 
 ## Install
 
-You need Node.js 18.20, 20, or 22, and Homebridge 1.8 (2.0 beta should work).
+You need Node.js 22 (22.12 or later) or 24, and Homebridge 1.8 (2.0 beta should work).
 
 In the Homebridge UI, open Plugins and search for **LK Arc** or `homebridge-lk-arc`. From a shell:
 
@@ -157,7 +159,7 @@ Setpoint changes and the discovery summary are logged at info even when debug is
 | Login fails | Check the email and password in the LK app. A 401 on `auth/auth/login` means the cloud rejected those credentials. Confirm the Pi can reach `https://link2.lk.nu/`. |
 | No rooms found | The account's user structure has no `arc-sense` / `arc-tune` sensor with a non-null `desiredTemperature`. Cubic detectors and the hub itself are ignored on purpose. Turn on debug and look for `Discovered 0 room(s)`. |
 | 429 rate limit | The cloud asked us to slow down. The plugin honours `Retry-After` (or waits 5 seconds) up to three times, then backs off the poll, up to 30 minutes. Raise `pollIntervalMinutes`. Do not run several bridges against the same public IP if you can avoid it. |
-| Values not updating | Leave debug on for one poll. A warning that ends with "Keeping last known values" means the last good reading is still on the accessory. Hub structure failures fall back to a per-sensor read. |
+| Values not updating | Leave debug on for one poll. A warning that ends with "Keeping last known values" means the last good reading is still on the accessory. "No fresh reading for <room>" means the room is now shown as faulted until a reading succeeds. Hub structure failures fall back to a per-sensor read. |
 | Setpoint not applied | Compare the Home app with the LK app after ~10 seconds (the write is debounced 1.5 seconds, then one refresh runs). The plugin does not POST when the rounded value already matches the cloud. A 400 in the log is the cloud rejecting the body. |
 | MAC encoding | If measurement or setpoint URLs fail and the path contains a raw colon, set `"encodeMac": true` and restart. Turn it back off if the encoded form is what fails. |
 | Plugin missing in the UI | Search for `homebridge-lk-arc` in Plugins, or run `sudo hb-service add homebridge-lk-arc`, then restart. For a git checkout, `npm run build` must have produced `dist/index.js` before you install that directory. |
@@ -184,7 +186,7 @@ npm run build
 npm test
 ```
 
-Tests use the synthetic fixtures and never call LK. CI runs lint, `tsc`, and the tests on Node 20 and 22. Publishing is a separate workflow that runs only when a `vX.Y.Z` tag is pushed.
+Tests use the synthetic fixtures and never call LK. CI runs lint, `tsc`, and the tests on Node 22 and 24. Publishing is a separate workflow that runs only when a `vX.Y.Z` tag is pushed.
 
 ## License
 
