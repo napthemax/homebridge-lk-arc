@@ -1,4 +1,4 @@
-import { errorMessage, maskSecrets } from './redact';
+import { errorMessage, maskSecrets, truncate } from './redact';
 import {
   API_BASE_URL,
   LK_HEADERS,
@@ -61,11 +61,44 @@ const SUCCESS_LENIENT = new Set([200, 201, 204]);
 
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
+const ERROR_SNIPPET_MAX = 300;
+
+/** Six or eight hex octets, all separated by `:` or all by `-`, or the bare hex digits. */
+const MAC_FORMATS = [
+  /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/,
+  /^[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}$/,
+  /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){7}$/,
+  /^[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){7}$/,
+  /^[0-9A-Fa-f]{12}$/,
+  /^[0-9A-Fa-f]{16}$/,
+];
+
+/** LK user ids are GUIDs and hub identities are short serials; both stay one path segment. */
+const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function isValidMac(mac: string): boolean {
+  return MAC_FORMATS.some((format) => format.test(mac));
+}
+
+export function isValidIdentifier(value: string): boolean {
+  return IDENTIFIER_PATTERN.test(value) && !value.includes('..');
+}
+
+function identifierSegment(value: string, label: string): string {
+  if (typeof value !== 'string' || !isValidIdentifier(value)) {
+    throw new LkInputError(`Refusing to use an invalid ${label} in an LK API path`);
+  }
+  return encodeURIComponent(value);
+}
+
 /**
  * Paths are the only LK endpoints this plugin calls.
  * MAC segments go through formatMacForPath so encoding can be switched in one place.
  */
 export function formatMacForPath(mac: string, encodeMac: boolean): string {
+  if (typeof mac !== 'string' || !isValidMac(mac)) {
+    throw new LkInputError('Refusing to use an invalid MAC address in an LK API path');
+  }
   return encodeMac ? encodeURIComponent(mac) : mac;
 }
 
@@ -74,8 +107,8 @@ export function apiPaths(encodeMac: boolean) {
     login: 'auth/auth/login',
     refresh: 'auth/auth/refresh',
     user: 'auth/auth/user',
-    userStructure: (userId: string) => `service/users/user/${userId}/structure/false`,
-    hubStructure: (hubIdentity: string) => `service/arc/hub/${hubIdentity}/structure/false`,
+    userStructure: (userId: string) => `service/users/user/${identifierSegment(userId, 'user id')}/structure/false`,
+    hubStructure: (hubIdentity: string) => `service/arc/hub/${identifierSegment(hubIdentity, 'hub identity')}/structure/false`,
     senseMeasurement: (mac: string) => `service/arc/sense/${formatMacForPath(mac, encodeMac)}/measurement/true`,
     senseTemperature: (mac: string) => `control/arc/sense/${formatMacForPath(mac, encodeMac)}/temperature`,
   };
@@ -96,6 +129,23 @@ export class LkAuthError extends Error {
     super(message);
     this.name = 'LkAuthError';
   }
+}
+
+export class LkInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LkInputError';
+  }
+}
+
+/** Auth responses can echo credentials or tokens, so only a fixed reason is ever logged. */
+export function authFailureReason(status: number): string {
+  if (status === 400) return 'request rejected';
+  if (status === 401 || status === 403) return 'credentials or token rejected';
+  if (status === 404) return 'endpoint not found';
+  if (status === 429) return 'rate limited';
+  if (status >= 500) return 'LK server error';
+  return 'unexpected response';
 }
 
 const noopLogger: PluginLogger = {
@@ -435,8 +485,10 @@ export class LkClient implements LkApi {
   ): unknown {
     const ok = lenient ? SUCCESS_LENIENT : SUCCESS_JSON;
     if (!ok.has(status)) {
-      const snippet = text.trim().slice(0, 300);
-      const message = this.mask(`${method} ${path} failed with ${status}${snippet ? `: ${snippet}` : ''}`);
+      const detail = this.isAuthPath(path)
+        ? authFailureReason(status)
+        : truncate(this.mask(text.trim()), ERROR_SNIPPET_MAX);
+      const message = this.mask(`${method} ${path} failed with ${status}${detail ? `: ${detail}` : ''}`);
       this.warn(message);
       if (status === 401 && (path === this.paths.login || path === this.paths.refresh)) {
         throw new LkAuthError(message);
