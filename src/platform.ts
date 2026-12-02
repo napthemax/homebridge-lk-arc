@@ -15,6 +15,7 @@ import {
   SETPOINT_REFRESH_DELAY_MS,
   nextPollDelayMs,
   resolveSettings,
+  staleAfterMs,
   type ResolvedSettings,
 } from './settings';
 import type { LkApi, SenseMeasurements } from './types';
@@ -31,6 +32,7 @@ export class LkArcPlatform implements DynamicPlatformPlugin {
   private readonly settings: ResolvedSettings | null;
   private readonly client: LkApi | null;
   private readonly schedule: ScheduleFn;
+  private readonly now: () => number;
   private readonly accessories = new Map<string, PlatformAccessory>();
   private readonly rooms = new Map<string, LkRoomAccessory>();
 
@@ -50,6 +52,7 @@ export class LkArcPlatform implements DynamicPlatformPlugin {
   ) {
     this.settings = resolveSettings(config);
     this.schedule = deps.schedule ?? defaultSchedule;
+    this.now = deps.now ?? Date.now;
     if (deps.client) {
       this.client = deps.client;
     } else if (this.settings) {
@@ -139,8 +142,19 @@ export class LkArcPlatform implements DynamicPlatformPlugin {
     }
     this.pollFlight = this.pollOnceInner().finally(() => {
       this.pollFlight = null;
+      this.markStaleRooms();
     });
     return this.pollFlight;
+  }
+
+  private markStaleRooms(): void {
+    if (!this.settings) {
+      return;
+    }
+    const maxAge = staleAfterMs(this.settings.pollIntervalMs);
+    for (const room of this.rooms.values()) {
+      room.markStaleIfOlderThan(maxAge);
+    }
   }
 
   requestRefreshSoon(): void {
@@ -294,6 +308,7 @@ export class LkArcPlatform implements DynamicPlatformPlugin {
         deviceRole,
         roomName: name,
         schedule: this.schedule,
+        now: this.now,
         setTemperature: async (targetMac, tenths) => {
           if (!this.client) {
             throw new Error('LK Arc is not configured');
@@ -301,6 +316,7 @@ export class LkArcPlatform implements DynamicPlatformPlugin {
           await this.client.setTemperature(targetMac, tenths);
         },
         onCommitted: () => this.requestRefreshSoon(),
+        onSetpointFailed: () => this.requestRefreshSoon(),
         onRename: () => this.api.updatePlatformAccessories([accessory]),
       });
       this.rooms.set(accessory.UUID, room);
