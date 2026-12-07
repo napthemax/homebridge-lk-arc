@@ -5,7 +5,13 @@ import { PlatformAccessory as HapAccessory } from 'homebridge/lib/platformAccess
 import { LkArcPlatform } from '../src/platform';
 import { LkClient } from '../src/lkClient';
 import { LkRoomAccessory, type ScheduleFn } from '../src/roomAccessory';
-import { PLATFORM_NAME, PLUGIN_NAME } from '../src/settings';
+import {
+  PLATFORM_NAME,
+  PLUGIN_NAME,
+  SETPOINT_DEBOUNCE_MS,
+  SETPOINT_REFRESH_DELAY_MS,
+  staleAfterMs,
+} from '../src/settings';
 import type { HubStructure, LkApi, Realestate, SenseMeasurements } from '../src/types';
 import {
   EMAIL,
@@ -407,7 +413,7 @@ describe('platform', () => {
   });
 });
 
-function setCharacteristicValue(characteristic: { setValue: (value: string, callback: (error?: Error | null) => void) => void }, value: string): Promise<void> {
+function setCharacteristicValue<T extends string | number>(characteristic: { setValue: (value: T, callback: (error?: Error | null) => void) => void }, value: T): Promise<void> {
   return new Promise((resolve, reject) => {
     characteristic.setValue(value, (error) => {
       if (error) {
@@ -498,6 +504,273 @@ describe('room names', () => {
       .toBe('Salong Humidity');
     expect(accessory.getService(Service.AccessoryInformation)?.getCharacteristic(Characteristic.Model).value)
       .toBe('arc-tune');
+  });
+});
+
+describe('room health', () => {
+  const MINUTE = 60_000;
+  const { Characteristic } = hap;
+
+  function status(accessory: PlatformAccessory) {
+    const service = thermostat(accessory);
+    return {
+      fault: service.getCharacteristic(Characteristic.StatusFault).value,
+      active: service.getCharacteristic(Characteristic.StatusActive).value,
+    };
+  }
+
+  function healthyTune(): SenseMeasurements {
+    return { ...tuneMeasurement(), connectionState: 'connected' };
+  }
+
+  function setupPlatform(options: { failAll?: () => boolean; failTune?: () => boolean; now: () => number }) {
+    const log = captureLogger();
+    const localSchedule = manualSchedule();
+    const localApi = createApi();
+    const client: LkApi = {
+      async ensureUserId() {
+        return 'user-1';
+      },
+      async getUserStructure() {
+        if (options.failAll?.()) throw new Error('cloud down');
+        return fixture<Realestate[]>('user_structure.json');
+      },
+      async getHubStructure() {
+        return fixture<HubStructure>('hub_structure.json');
+      },
+      async getSenseMeasurement() {
+        if (options.failTune?.()) throw new Error('sense down');
+        return healthyTune();
+      },
+      async setTemperature() {},
+    };
+    const platform = new LkArcPlatform(log.log, {
+      platform: PLATFORM_NAME,
+      email: EMAIL,
+      password: PASSWORD,
+      pollIntervalMinutes: 5,
+    }, localApi as unknown as API, { client, schedule: localSchedule.schedule, now: options.now });
+    return { platform, api: localApi, log, schedule: localSchedule };
+  }
+
+  it('uses three poll intervals and at least 15 minutes as the staleness threshold', () => {
+    expect(staleAfterMs(5 * MINUTE)).toBe(15 * MINUTE);
+    expect(staleAfterMs(1 * MINUTE)).toBe(15 * MINUTE);
+    expect(staleAfterMs(10 * MINUTE)).toBe(30 * MINUTE);
+  });
+
+  it('faults a room after polls fail past the threshold and clears it on the next good reading', async () => {
+    let now = 1_000_000;
+    let down = false;
+    const { platform, api, log } = setupPlatform({ now: () => now, failAll: () => down });
+
+    await platform.pollLoopOnce();
+    const living = api.registered.find((accessory) => accessory.context.mac === MAC_SENSE);
+    const bath = api.registered.find((accessory) => accessory.context.mac === MAC_TUNE);
+    if (!living || !bath) throw new Error('rooms missing');
+    expect(status(living)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+    const temperature = thermostat(living).getCharacteristic(Characteristic.CurrentTemperature).value;
+
+    down = true;
+    now += 10 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(status(living)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+
+    now += 5 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(status(living)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+    expect(status(bath)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+    expect(thermostat(living).getCharacteristic(Characteristic.CurrentTemperature).value).toBe(temperature);
+    expect(log.text()).toContain('No fresh reading for Vardagsrum in 15 minute(s)');
+    expect(api.unregistered).toHaveLength(0);
+
+    const warnings = log.lines.filter((line) => line.message.startsWith('No fresh reading')).length;
+    now += 20 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(log.lines.filter((line) => line.message.startsWith('No fresh reading')).length).toBe(warnings);
+
+    down = false;
+    now += 1 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(status(living)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+    expect(status(bath)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+    expect(log.text()).toContain('Vardagsrum is reporting again');
+  });
+
+  it('faults only the room whose own reads keep failing', async () => {
+    let now = 1_000_000;
+    let tuneDown = false;
+    const { platform, api } = setupPlatform({ now: () => now, failTune: () => tuneDown });
+    await platform.pollLoopOnce();
+    const living = api.registered.find((accessory) => accessory.context.mac === MAC_SENSE)!;
+    const bath = api.registered.find((accessory) => accessory.context.mac === MAC_TUNE)!;
+
+    tuneDown = true;
+    for (let i = 0; i < 3; i += 1) {
+      now += 5 * MINUTE;
+      await platform.pollLoopOnce();
+    }
+    expect(status(living)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+    expect(status(bath)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+
+    tuneDown = false;
+    now += 5 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(status(bath)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+  });
+
+  it('keeps an offline room faulted after it stops being stale', () => {
+    let now = 0;
+    const accessory = new HapAccessory('Badrum', hap.uuid.generate('offline-stale'));
+    const room = new LkRoomAccessory({
+      hap,
+      log: captureLogger().log,
+      accessory,
+      mac: MAC_TUNE,
+      deviceRole: 'arc-tune',
+      roomName: 'Badrum',
+      now: () => now,
+      setTemperature: async () => {},
+    });
+    room.apply(healthyTune());
+    expect(room.lastMeasurementAt).toBe(0);
+    now = 20 * MINUTE;
+    expect(room.markStaleIfOlderThan(15 * MINUTE)).toBe(true);
+    expect(status(accessory)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+    room.apply(tuneMeasurement());
+    expect(room.isStale()).toBe(false);
+    expect(room.lastMeasurementAt).toBe(20 * MINUTE);
+    expect(status(accessory)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+    room.apply(healthyTune());
+    expect(status(accessory)).toEqual({ fault: Characteristic.StatusFault.NO_FAULT, active: true });
+  });
+
+  it('faults a cached room that gets no reading after launch', async () => {
+    let now = 0;
+    const { platform, api } = setupPlatform({ now: () => now, failAll: () => true });
+    const cachedRoom = new HapAccessory('Vardagsrum', hap.uuid.generate(MAC_SENSE));
+    cachedRoom.context.mac = MAC_SENSE;
+    platform.configureAccessory(cachedRoom);
+
+    await platform.pollLoopOnce();
+    expect(thermostat(cachedRoom).getCharacteristic(Characteristic.StatusFault).value)
+      .toBe(Characteristic.StatusFault.NO_FAULT);
+    now = 15 * MINUTE;
+    await platform.pollLoopOnce();
+    expect(status(cachedRoom)).toEqual({ fault: Characteristic.StatusFault.GENERAL_FAULT, active: false });
+    expect(api.unregistered).toHaveLength(0);
+  });
+
+  function failingRoom(options: { fail: () => boolean; onSetpointFailed?: () => void }) {
+    const log = captureLogger();
+    const queued: Array<() => Promise<void> | void> = [];
+    const sent: number[] = [];
+    const accessory = new HapAccessory('Vardagsrum', hap.uuid.generate(`setpoint-${Math.random()}`));
+    const room = new LkRoomAccessory({
+      hap,
+      log: log.log,
+      accessory,
+      mac: MAC_SENSE,
+      deviceRole: 'arc-sense',
+      roomName: 'Vardagsrum',
+      schedule: (fn) => {
+        queued.push(fn);
+        return { cancel() {} };
+      },
+      setTemperature: async (_mac, tenths) => {
+        sent.push(tenths);
+        if (options.fail()) throw new Error('LK rejected the setpoint');
+      },
+      onSetpointFailed: options.onSetpointFailed,
+    });
+    const target = thermostat(accessory).getCharacteristic(Characteristic.TargetTemperature);
+    return { room, log, queued, sent, target };
+  }
+
+  it('reverts the HomeKit target and asks for a re-read when a setpoint write fails', async () => {
+    let failures = 0;
+    const { room, log, queued, sent, target } = failingRoom({
+      fail: () => true,
+      onSetpointFailed: () => {
+        failures += 1;
+      },
+    });
+    room.apply(fixture<SenseMeasurements>('sense_measurement.json'));
+    expect(target.value).toBeCloseTo(22, 5);
+
+    await setCharacteristicValue(target, 21.5);
+    expect(target.value).toBeCloseTo(21.5, 5);
+    await queued.at(-1)?.();
+
+    expect(sent).toEqual([215]);
+    expect(target.value).toBeCloseTo(22, 5);
+    expect(failures).toBe(1);
+    expect(log.text()).toContain('Setpoint 21.5°C for Vardagsrum was not applied. HomeKit target reverted to 22°C.');
+    expect(log.lines.some((line) => line.level === 'error' && line.message.includes('LK rejected the setpoint'))).toBe(true);
+    expect(log.text()).not.toContain('set to 21.5');
+
+    room.apply(fixture<SenseMeasurements>('sense_measurement.json'));
+    expect(target.value).toBeCloseTo(22, 5);
+  });
+
+  it('does not revert over a newer slider value queued while the failed write was in flight', async () => {
+    let failures = 0;
+    let fail = true;
+    const { room, queued, target } = failingRoom({
+      fail: () => fail,
+      onSetpointFailed: () => {
+        failures += 1;
+      },
+    });
+    room.apply(fixture<SenseMeasurements>('sense_measurement.json'));
+    await setCharacteristicValue(target, 21.5);
+    const flush = queued.at(-1)!;
+    const inFlight = flush();
+    await setCharacteristicValue(target, 23);
+    await inFlight;
+    expect(failures).toBe(1);
+    expect(target.value).toBeCloseTo(23, 5);
+
+    fail = false;
+    await queued.at(-1)?.();
+    expect(target.value).toBeCloseTo(23, 5);
+  });
+
+  it('schedules a refresh after a failed setpoint on the platform', async () => {
+    const localSchedule = manualSchedule();
+    const localApi = createApi();
+    const platform = new LkArcPlatform(captureLogger().log, {
+      platform: PLATFORM_NAME,
+      email: EMAIL,
+      password: PASSWORD,
+    }, localApi as unknown as API, {
+      schedule: localSchedule.schedule,
+      client: {
+        async ensureUserId() {
+          return 'user-1';
+        },
+        async getUserStructure() {
+          return fixture<Realestate[]>('user_structure.json');
+        },
+        async getHubStructure() {
+          return fixture<HubStructure>('hub_structure.json');
+        },
+        async getSenseMeasurement() {
+          return healthyTune();
+        },
+        async setTemperature() {
+          throw new Error('LK rejected the setpoint');
+        },
+      },
+    });
+    await platform.pollOnce();
+    const living = localApi.registered.find((accessory) => accessory.context.mac === MAC_SENSE)!;
+    const target = thermostat(living).getCharacteristic(Characteristic.TargetTemperature);
+    await setCharacteristicValue(target, 21);
+    const debounce = localSchedule.pending.find((item) => item.ms === SETPOINT_DEBOUNCE_MS)!;
+    await debounce.fn();
+    expect(target.value).toBeCloseTo(22, 5);
+    expect(localSchedule.pending.some((item) => item.ms === SETPOINT_REFRESH_DELAY_MS)).toBe(true);
   });
 });
 

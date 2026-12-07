@@ -41,6 +41,11 @@ export class SetpointDebouncer {
     return this.pendingCelsius !== undefined;
   }
 
+  /** The last setpoint LK reported or accepted, in tenths. */
+  confirmedTenths(): number | null {
+    return this.lastTenths;
+  }
+
   noteRemoteTenths(tenths: number | null): void {
     if (this.pendingCelsius !== undefined) {
       return;
@@ -93,6 +98,7 @@ export interface RoomAccessoryOptions {
   roomName: string;
   setTemperature: (mac: string, tenths: number) => Promise<void>;
   onCommitted?: () => void;
+  onSetpointFailed?: () => void;
   onRename?: (name: string) => void;
   schedule?: ScheduleFn;
   debounceMs?: number;
@@ -115,6 +121,7 @@ export class LkRoomAccessory {
   private readonly debouncer: SetpointDebouncer;
   private readonly setTemperature: (mac: string, tenths: number) => Promise<void>;
   private readonly onCommitted?: () => void;
+  private readonly onSetpointFailed?: () => void;
   private readonly onRename?: (name: string) => void;
   private roomName: string;
   private deviceRole: string;
@@ -122,6 +129,10 @@ export class LkRoomAccessory {
   private acceptedTenths: number | null = null;
   private acceptRemoteAfter = 0;
   private readonly watchedNames = new WeakSet<Service>();
+  private readonly trackingSince: number;
+  private lastMeasurementTime: number | null = null;
+  private stale = false;
+  private offline = false;
 
   constructor(options: RoomAccessoryOptions) {
     this.hap = options.hap;
@@ -132,8 +143,10 @@ export class LkRoomAccessory {
     this.deviceRole = options.deviceRole;
     this.setTemperature = options.setTemperature;
     this.onCommitted = options.onCommitted;
+    this.onSetpointFailed = options.onSetpointFailed;
     this.onRename = options.onRename;
     this.now = options.now ?? Date.now;
+    this.trackingSince = this.now();
     this.accessory.context.mac = options.mac;
     this.accessory.context.deviceRole = options.deviceRole;
 
@@ -231,15 +244,48 @@ export class LkRoomAccessory {
       this.writeHumidity(percent);
     }
 
-    const offline = looksOffline(measurement.connectionState);
-    const fault = Characteristic.StatusFault;
-    this.characteristic(fault).updateValue(offline ? fault.GENERAL_FAULT : fault.NO_FAULT);
-    this.characteristic(Characteristic.StatusActive).updateValue(!offline);
+    this.offline = looksOffline(measurement.connectionState);
+    this.lastMeasurementTime = this.now();
+    if (this.stale) {
+      this.stale = false;
+      this.log.info(`${this.roomName} is reporting again`);
+    }
+    this.writeStatus();
     this.writeBattery(measurement);
     this.characteristic(Characteristic.TargetHeatingCoolingState)
       .updateValue(Characteristic.TargetHeatingCoolingState.HEAT);
     this.characteristic(Characteristic.TemperatureDisplayUnits)
       .updateValue(Characteristic.TemperatureDisplayUnits.CELSIUS);
+  }
+
+  /** Time of the last measurement applied to this room, or null if none since launch. */
+  get lastMeasurementAt(): number | null {
+    return this.lastMeasurementTime;
+  }
+
+  isStale(): boolean {
+    return this.stale;
+  }
+
+  /**
+   * Show the room as faulted and inactive once it has gone longer than maxAgeMs
+   * without a fresh measurement. A cached accessory counts from launch.
+   */
+  markStaleIfOlderThan(maxAgeMs: number): boolean {
+    if (this.stale) {
+      return true;
+    }
+    const since = this.lastMeasurementTime ?? this.trackingSince;
+    const age = this.now() - since;
+    if (age < maxAgeMs) {
+      return false;
+    }
+    this.stale = true;
+    this.writeStatus();
+    this.log.warn(
+      `No fresh reading for ${this.roomName} in ${Math.round(age / 60_000)} minute(s). Showing it as faulted in HomeKit.`,
+    );
+    return true;
   }
 
   setIdentity(roomName: string, deviceRole: string): void {
@@ -252,8 +298,40 @@ export class LkRoomAccessory {
     this.debouncer.cancel();
   }
 
+  private writeStatus(): void {
+    const { Characteristic } = this.hap;
+    const faulted = this.stale || this.offline;
+    const fault = Characteristic.StatusFault;
+    this.characteristic(fault).updateValue(faulted ? fault.GENERAL_FAULT : fault.NO_FAULT);
+    this.characteristic(Characteristic.StatusActive).updateValue(!faulted);
+  }
+
+  /**
+   * HomeKit already shows the value the user picked. Put back the last setpoint
+   * LK confirmed, unless a newer change is queued, and ask for a fresh read.
+   */
+  private revertFailedSetpoint(tenths: number): void {
+    const confirmed = this.debouncer.confirmedTenths();
+    if (!this.debouncer.hasPending()) {
+      if (confirmed !== null) {
+        this.characteristic(this.hap.Characteristic.TargetTemperature).updateValue(tenthsToCelsius(confirmed));
+        this.log.warn(
+          `Setpoint ${tenths / 10}°C for ${this.roomName} was not applied. HomeKit target reverted to ${confirmed / 10}°C.`,
+        );
+      } else {
+        this.log.warn(`Setpoint ${tenths / 10}°C for ${this.roomName} was not applied. Re-reading it from LK.`);
+      }
+    }
+    this.onSetpointFailed?.();
+  }
+
   private async commitSetpoint(tenths: number): Promise<void> {
-    await this.setTemperature(this.mac, tenths);
+    try {
+      await this.setTemperature(this.mac, tenths);
+    } catch (err) {
+      this.revertFailedSetpoint(tenths);
+      throw err;
+    }
     this.acceptedTenths = tenths;
     this.acceptRemoteAfter = this.now() + SETPOINT_ECHO_GRACE_MS;
     this.characteristic(this.hap.Characteristic.TargetTemperature).updateValue(tenths / 10);

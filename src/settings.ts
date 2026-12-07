@@ -29,6 +29,9 @@ export const MIN_CELSIUS = 5;
 export const MAX_CELSIUS = 30;
 export const DEFAULT_POLL_INTERVAL_MINUTES = 5;
 export const MAX_POLL_BACKOFF_MS = 30 * 60 * 1000;
+/** A room with no fresh reading for this many poll intervals (and at least STALE_MIN_MS) shows a fault. */
+export const STALE_POLL_INTERVALS = 3;
+export const STALE_MIN_MS = 15 * 60 * 1000;
 export const RATE_LIMIT_RETRIES = 3;
 export const RATE_LIMIT_DEFAULT_SECONDS = 5;
 export const TRANSIENT_RETRIES = 3;
@@ -69,6 +72,10 @@ export function nextPollDelayMs(consecutiveFailures: number, intervalMs: number)
   }
   const factor = 2 ** Math.min(consecutiveFailures, 16);
   return Math.min(intervalMs * factor, MAX_POLL_BACKOFF_MS);
+}
+
+export function staleAfterMs(intervalMs: number): number {
+  return Math.max(STALE_MIN_MS, intervalMs * STALE_POLL_INTERVALS);
 }
 
 export function resolveSettings(config: PlatformConfig): ResolvedSettings | null {
