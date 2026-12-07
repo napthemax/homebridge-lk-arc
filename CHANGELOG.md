@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.4 - 2026-12-07
+
+Development tooling only. The published plugin code, dependencies and supported Node.js versions are unchanged.
+
+- Upgrade ESLint to 9.39 with a flat config (`eslint.config.mjs`) and the `typescript-eslint` package (8.74). This removes the dev-only `glob` advisory GHSA-c6wh-w8c3-cv3g, so `npm audit` reports no vulnerabilities.
+
 ## 0.1.3 - 2026-12-07
 
 - Note the 2026-11-01 live check (one account, four rooms) in the README and in the Sunday test notes.
