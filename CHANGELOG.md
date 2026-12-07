@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-07
+
 - Note the 2026-11-01 live check (one account, four rooms) in the README and in the Sunday test notes.
 - Run GitHub Actions checkout and setup-node on their current major versions, which use Node 24.
 - Never log response bodies from `auth/auth/login`, `auth/auth/refresh` or `auth/auth/user`; log the status and a short fixed reason instead. Other error snippets are masked before they are shortened, and JSON-escaped copies of the password and tokens are masked too.
